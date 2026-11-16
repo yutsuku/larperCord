@@ -114,7 +114,7 @@ fn nextChannel(ctx: *d.Ctx, delta: i32) void {
         at = @mod(at + delta, n);
         const id = list[@intCast(at)];
         const cs = ctx.store.channel(id) orelse continue;
-        if (cs.info.kind != .text or id == cur) continue;
+        if (cs.info.kind != .text or id == cur or !ctx.store.canAccess(&cs.info)) continue;
         ctx.act(.{ .select_channel = id });
         keep_blur = true;
         return;

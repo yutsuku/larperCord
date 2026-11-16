@@ -18,6 +18,7 @@ const types = @import("../core/types.zig");
 const threads = @import("comp_threads.zig");
 const ev = @import("../core/event.zig");
 const voz = @import("../core/voz.zig");
+const channel_filter = @import("../core/channel_filter.zig");
 const dm_requests = @import("dm_requests.zig");
 const devices = @import("device_menu.zig");
 const voice_timer = @import("voice_timer.zig");
@@ -128,10 +129,11 @@ pub fn channelList(ctx: *d.Ctx, n: *const kdl.Node, r_in: d.Rect) void {
     const open_parent = threads.openParent(ctx);
     const y_top = y;
     const active = ctx.st.activeChannel();
+    const vis = visibleRows(ctx, g.id, ids, active orelse 0, ctx.st.voice orelse 0);
     // Passou do que aparece e nada mudou desde o último quadro inteiro: a altura
     // total já é conhecida. Sem isso, cada quadro consulta os canais que nem
     // estão na tela (são centenas num servidor grande).
-    const height_key: ListKey = .{ .node = n, .guild = g.id, .rev = ctx.store.rev, .threads = ctx.store.threads_rev, .collapsed = ctx.st.collapsed.count(), .active = active orelse 0, .voice = ctx.st.voice orelse 0, .theme = ctx.st.theme_gen };
+    const height_key: ListKey = .{ .node = n, .guild = g.id, .rev = ctx.store.rev, .threads = ctx.store.threads_rev, .collapsed = ctx.st.collapsed.count(), .active = active orelse 0, .voice = ctx.st.voice orelse 0, .theme = ctx.st.theme_gen, .show_hidden = ctx.st.settings.show_hidden_channels };
     const known_h: ?f32 = if (std.meta.eql(list_key, height_key)) list_h else null;
     for (ids, 0..) |id, idx| {
         if (known_h) |h| if (y > vis_bottom) {
@@ -140,6 +142,8 @@ pub fn channelList(ctx: *d.Ctx, n: *const kdl.Node, r_in: d.Rect) void {
         };
         const cs = ctx.store.channel(id) orelse continue;
         const ch = &cs.info;
+        // Hidden: no row, no height, and (below) never counted as the last of its category.
+        if (vis) |v| if (!v[idx]) continue;
         if (ch.kind == .category) {
             cat_id = id;
             collapsed_cat = ctx.st.collapsed.contains(id);
@@ -159,7 +163,9 @@ pub fn channelList(ctx: *d.Ctx, n: *const kdl.Node, r_in: d.Rect) void {
         if (y + row_h < vis_top or y > vis_bottom) {
             y += row_h;
         } else {
-            const last = idx + 1 >= ids.len or (ctx.store.channel(ids[idx + 1]) orelse cs).info.kind == .category;
+            var next = idx + 1;
+            if (vis) |v| while (next < ids.len and !v[next]) : (next += 1) {};
+            const last = next >= ids.len or (ctx.store.channel(ids[next]) orelse cs).info.kind == .category;
             y = row(ctx, dl, fam, variant, cs, idx, r, y, last);
         }
         // As threads ativas logo abaixo do pai. Cada canal custa uma busca no
@@ -201,9 +207,47 @@ pub fn viewBanner(ctx: *d.Ctx, g: *const types.Guild) void {
 }
 
 /// O que muda a altura da lista de canais.
-const ListKey = struct { node: ?*const kdl.Node = null, guild: Id = 0, rev: u32 = 0, threads: u32 = 0, collapsed: u32 = 0, active: Id = 0, voice: Id = 0, theme: u32 = 0 };
+const ListKey = struct { node: ?*const kdl.Node = null, guild: Id = 0, rev: u32 = 0, threads: u32 = 0, collapsed: u32 = 0, active: Id = 0, voice: Id = 0, theme: u32 = 0, show_hidden: bool = false };
 var list_key: ListKey = .{};
 var list_h: f32 = 0;
+
+const VisKey = struct { guild: Id = 0, rev: u32 = 0, len: usize = 0, keep_a: Id = 0, keep_b: Id = 0 };
+var vis_key: VisKey = .{};
+var vis_buf: std.ArrayList(bool) = .empty;
+
+/// Which rows of the guild's channel list show (parallel to `ids`), or null when all
+/// do. Channels the user may not see are hidden, and so is a category with none
+/// left under it (core/channel_filter.zig); the setting turns that off. `keep_a` and
+/// `keep_b` (the open channel and the voice channel) always show, so the user never
+/// loses sight of where they are. Rebuilt only when the list, the permissions
+/// (`store.rev` moves on every role, member and channel event) or those two change.
+fn visibleRows(ctx: *d.Ctx, guild: Id, ids: []const Id, keep_a: Id, keep_b: Id) ?[]const bool {
+    if (ctx.st.settings.show_hidden_channels) return null;
+    const key: VisKey = .{ .guild = guild, .rev = ctx.store.rev, .len = ids.len, .keep_a = keep_a, .keep_b = keep_b };
+    if (vis_buf.items.len == ids.len and std.meta.eql(vis_key, key)) return vis_buf.items;
+    vis_buf.resize(std.heap.c_allocator, ids.len) catch return null;
+    const Src = struct {
+        ctx: *d.Ctx,
+        ids: []const Id,
+        keep_a: Id,
+        keep_b: Id,
+
+        pub fn isCategory(s: @This(), i: usize) bool {
+            const cs = s.ctx.store.channel(s.ids[i]) orelse return false;
+            return cs.info.kind == .category;
+        }
+
+        pub fn canSee(s: @This(), i: usize) bool {
+            const id = s.ids[i];
+            if (id == s.keep_a or id == s.keep_b) return true;
+            const cs = s.ctx.store.channel(id) orelse return true;
+            return s.ctx.store.canView(&cs.info);
+        }
+    };
+    channel_filter.fill(vis_buf.items, Src{ .ctx = ctx, .ids = ids, .keep_a = keep_a, .keep_b = keep_b });
+    vis_key = key;
+    return vis_buf.items;
+}
 
 fn category(ctx: *d.Ctx, dl: *c.ImDrawList, fam: *d.Family, variant: Variant, ch: *const types.Channel, idx: usize, r: d.Rect, y_in: f32, collapsed: bool) f32 {
     var y = y_in + (if (variant == .tree) @as(f32, 6) else 14);

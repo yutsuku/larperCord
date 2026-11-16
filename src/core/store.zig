@@ -2202,6 +2202,13 @@ pub const Store = struct {
         return p;
     }
 
+    /// Dá para ver o canal (VIEW_CHANNEL)? É o que decide se ele aparece na lista de
+    /// canais; num canal de voz, entrar é outra permissão (ele aparece trancado).
+    /// Sem saber os cargos ainda, vale sim, como em `channelPermissions`.
+    pub fn canView(s: *const Store, ch: *const types.Channel) bool {
+        return s.channelPermissions(ch) & types.perm.view_channel != 0;
+    }
+
     /// Dá para abrir o canal? (ver; e, num de voz, também entrar)
     pub fn canAccess(s: *const Store, ch: *const types.Channel) bool {
         const p = s.channelPermissions(ch);
@@ -3408,6 +3415,42 @@ test "permissões da thread vêm do pai" {
     ow[0] = .{ .id = 5, .deny = types.perm.view_channel };
     cs.info.overwrites = ow;
     try std.testing.expect(!s.canAccess(th));
+}
+
+test "canView: só VIEW_CHANNEL decide; entrar num canal de voz é outra coisa" {
+    const c_alloc = std.heap.c_allocator;
+    var s = Store.init(std.testing.allocator);
+    defer s.deinit();
+    s.me = 1;
+    const cs = try testStore(&s);
+    const g = try c_alloc.alloc(types.Guild, 1);
+    g[0] = .{ .id = 5, .name = try c_alloc.dupe(u8, "g"), .acronym = try c_alloc.dupe(u8, "G"), .owner = 9 };
+    try s.apply(.{ .ready = .{ .me = 1, .users = try c_alloc.alloc(types.User, 0), .guilds = g, .channels = try c_alloc.alloc(types.Channel, 0), .voice = try c_alloc.alloc([2]Id, 0) } }, 0);
+    // Cargos ainda desconhecidos: não esconde nada à toa.
+    cs.info.overwrites = blk: {
+        const ow = try c_alloc.alloc(types.Overwrite, 1);
+        ow[0] = .{ .id = 5, .deny = types.perm.view_channel };
+        break :blk ow;
+    };
+    try std.testing.expect(s.canView(&cs.info));
+    const roles = try c_alloc.alloc(types.Role, 1);
+    roles[0] = .{ .id = 5, .guild = 5, .name = try c_alloc.dupe(u8, "@everyone"), .permissions = types.perm.view_channel | types.perm.send_messages };
+    try s.apply(.{ .roles = .{ .guild = 5, .roles = roles } }, 0);
+    // @everyone não pode ver o canal: some.
+    try std.testing.expect(!s.canView(&cs.info));
+    // Uma exceção só para nós devolve.
+    const ow2 = try c_alloc.alloc(types.Overwrite, 2);
+    ow2[0] = .{ .id = 5, .deny = types.perm.view_channel };
+    ow2[1] = .{ .id = 1, .member = true, .allow = types.perm.view_channel };
+    cs.info.overwrites = ow2;
+    try std.testing.expect(s.canView(&cs.info));
+    // Canal de voz que dá para ver mas não para entrar: continua na lista.
+    const ow3 = try c_alloc.alloc(types.Overwrite, 1);
+    ow3[0] = .{ .id = 5, .deny = types.perm.connect };
+    cs.info.overwrites = ow3;
+    cs.info.kind = .voice;
+    try std.testing.expect(s.canView(&cs.info));
+    try std.testing.expect(!s.canAccess(&cs.info));
 }
 
 test "grupo: gente entra e sai (repetido não muda nada) e pedido aceito sai do pedido" {

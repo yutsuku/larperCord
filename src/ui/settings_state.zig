@@ -139,6 +139,9 @@ pub const Settings = struct {
     autoplay_gifs: bool = true,
     /// Imagens e GIFs que vêm de links (embeds).
     show_embeds: bool = true,
+    /// Show channels the user may not see (VIEW_CHANNEL) in the channel list. Off: they
+    /// are hidden, and so is a category with no visible channel left (core/channel_filter.zig).
+    show_hidden_channels: bool = false,
     /// Offer custom emoji that need Nitro (animated, or from another server) and send
     /// them as an attached image (core/artwork.zig). Off: they stay locked.
     suggest_nitro_emojis: bool = true,
