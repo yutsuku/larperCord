@@ -17,6 +17,8 @@ const devices = @import("device_menu.zig");
 
 pub fn memberList(ctx: *d.Ctx, n: *const kdl.Node, r: d.Rect) void {
     if (ctx.st.friends) return @import("comp_friends.zig").activeNow(ctx, n, r);
+    // Channels & Roles uses the whole width: no member list beside it.
+    if (ctx.st.browseOpen()) return;
     // Na tela da call, os membros do servidor dela (não os da aba escondida).
     const ch_id = if (@import("call_grid.zig").guildCall(ctx)) |vcs| vcs.info.id else ctx.st.activeChannel() orelse return;
     const cs = ctx.store.channel(ch_id) orelse return;

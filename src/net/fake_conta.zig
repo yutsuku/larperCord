@@ -6,6 +6,8 @@ const sys = @import("../platform/sys.zig");
 const types = @import("../core/types.zig");
 const conta = @import("../core/conta.zig");
 const conta_json = @import("conta_json.zig");
+const onboarding = @import("../core/onboarding.zig");
+const i18n = @import("../ui/i18n.zig");
 const conta_net = @import("conta_net.zig");
 const status_proto = @import("status_proto.zig");
 const ev = @import("../core/event.zig");
@@ -140,6 +142,15 @@ pub fn execute(g: anytype, cmd: conta.Cmd) void {
             _ = sent.friend_names.fetchAdd(1, .release);
             g.emit(.{ .conta = .{ .friend_by_name = byName(g, body) } });
         },
+        .onboarding_get => |guild| {
+            const ob = demoOnboarding(guild) catch return g.emit(.{ .conta = .{ .onboarding_failed = guild } });
+            g.emit(.{ .conta = .{ .onboarding = ob } });
+        },
+        .onboarding_put => |p| {
+            keep(p.body);
+            // The answer says what is picked now: what was sent.
+            g.emit(.{ .conta = .{ .onboarding_answers = .{ .guild = p.guild, .picked = alloc.dupe(types.Id, p.picked) catch return } } });
+        },
         .guild_settings => |gs| {
             keep(gs.body);
             sent.settings_guild.store(gs.guild, .monotonic);
@@ -189,6 +200,30 @@ fn byName(g: anytype, body: []const u8) conta.NameStatus {
 }
 
 /// Uma cópia para a interface (que libera a dela).
+/// Two questions for any demo server: a required single choice and an optional
+/// multiple choice, so the Customise tab shows both kinds.
+fn demoOnboarding(guild: types.Id) !onboarding.Onboarding {
+    var o: onboarding.Onboarding = .{ .guild = guild, .enabled = true, .arena = std.heap.ArenaAllocator.init(alloc) };
+    errdefer o.deinit();
+    const a = o.arena.allocator();
+    const base = guild * 100;
+    const hello = try a.dupe(onboarding.Option, &.{
+        .{ .id = base + 11, .title = i18n.tr("Oi!", "Hey!"), .emoji = .{ .name = "\u{1F44B}" } },
+        .{ .id = base + 12, .title = i18n.tr("Só olhando", "Just looking"), .description = i18n.tr("Sem pressa.", "No rush."), .emoji = .{ .name = "\u{1F440}" } },
+    });
+    const topics = try a.dupe(onboarding.Option, &.{
+        .{ .id = base + 21, .title = "Zig", .description = i18n.tr("Allocators, comptime e sofrimento.", "Allocators, comptime and suffering."), .emoji = .{ .name = "\u{26A1}" } },
+        .{ .id = base + 22, .title = "Rice", .description = i18n.tr("Mostre seu setup.", "Show off your setup."), .emoji = .{ .name = "\u{1F3A8}" } },
+        .{ .id = base + 23, .title = i18n.tr("Música", "Music"), .emoji = .{ .name = "\u{1F3B5}" } },
+    });
+    o.prompts = try a.dupe(onboarding.Prompt, &.{
+        .{ .id = base + 10, .title = i18n.tr("Bem-vindo ao servidor!", "Welcome to the server!"), .single_select = true, .required = true, .in_onboarding = true, .options = hello },
+        .{ .id = base + 20, .title = i18n.tr("O que te interessa?", "What are you into?"), .options = topics },
+    });
+    o.responses = try a.dupe(types.Id, &.{base + 11});
+    return o;
+}
+
 fn emitSettings(g: anytype, gs: conta.GuildSettings) void {
     var copy = gs;
     copy.overrides = alloc.dupe(conta.Override, gs.overrides) catch return;

@@ -181,6 +181,11 @@ pub const State = struct {
     friends: bool = false,
     /// Aba da tela de amigos: 0 online, 1 todos, 2 pendentes, 3 bloqueados.
     friends_tab: u8 = 0,
+    /// "Channels & Roles" open for this server (in place of the conversation); 0 =
+    /// closed. It shows only while its server is the open one.
+    browse: Id = 0,
+    /// Its tab: 0 Customise, 1 Browse Channels.
+    browse_tab: u8 = 1,
     /// DM pedida ao Discord: abre quando o canal chegar.
     pending_dm: Id = 0,
     voice: ?Id = null,
@@ -265,6 +270,11 @@ pub const State = struct {
 
     pub fn activeChannel(s: *const State) ?Id {
         return if (s.tab < s.tabs.items.len) s.tabs.items[s.tab] else null;
+    }
+
+    /// Is "Channels & Roles" showing (in place of the conversation of the open server)?
+    pub fn browseOpen(s: *const State) bool {
+        return s.browse != 0 and s.browse == s.guild;
     }
 
     /// GIFs e emojis animados tocam sozinhos só com a janela em foco, como no

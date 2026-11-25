@@ -8,6 +8,7 @@
 //! Tudo aqui sai de um clique: nada roda sozinho nem em lote.
 const std = @import("std");
 const types = @import("types.zig");
+const onboarding = @import("onboarding.zig");
 const Id = types.Id;
 
 /// `message_notifications` do Discord. `inherit` só vale num canal (segue o
@@ -24,6 +25,10 @@ pub const Override = struct {
     mute_window: i32 = -1,
     level: Level = .inherit,
     collapsed: bool = false,
+    /// `flags` of the override. Bit 12 (4096) is "followed" in a server with opt-in
+    /// channels (core/optin.zig); Discord keeps other bits here too, so a write of
+    /// the override has to send them back or it would drop them.
+    flags: u32 = 0,
 };
 
 /// As configurações de notificação de um servidor (ou das DMs, `guild` 0).
@@ -37,6 +42,8 @@ pub const GuildSettings = struct {
     level: ?Level = null,
     suppress_everyone: bool = false,
     suppress_roles: bool = false,
+    /// `flags` of the server's settings: bit 14 turns opt-in channels on (core/optin.zig).
+    flags: u32 = 0,
     /// Alocado com o alocador de quem montou (ver `freeList`).
     overrides: []Override = &.{},
 
@@ -188,7 +195,11 @@ pub fn settingsBody(gpa: std.mem.Allocator, cur: ?*const GuildSettings, change: 
             }
             try out.print(gpa, "{{\"channel_overrides\":{{\"{d}\":{{\"muted\":{},\"mute_config\":", .{ ch, o.muted });
             try writeMuteConfig(&out, gpa, o.muted, o.mute_end_ms, o.mute_window);
-            try out.print(gpa, ",\"message_notifications\":{d},\"collapsed\":{}}}}}}}", .{ @intFromEnum(o.level), o.collapsed });
+            try out.print(gpa, ",\"message_notifications\":{d},\"collapsed\":{}", .{ @intFromEnum(o.level), o.collapsed });
+            // The override goes whole, so its `flags` (a followed channel in an opt-in
+            // server) must go with it: left out, muting would unfollow the channel.
+            if (o.flags != 0) try out.print(gpa, ",\"flags\":{d}", .{o.flags});
+            try out.appendSlice(gpa, "}}}");
         },
     }
     return out.toOwnedSlice(gpa);
@@ -498,13 +509,24 @@ pub const Cmd = union(enum) {
     friend_by_name: []const u8,
     /// `guild` 0 = DMs ("@me"). `body` é o JSON de `settingsBody`.
     /// `demo`: só na demonstração, o que o Discord devolveria (`applied`).
-    guild_settings: struct { guild: Id, body: []const u8, demo: ?GuildSettings = null },
+    /// `bulk`: PATCH /users/@me/guilds/settings (the body names its servers, as
+    /// `optin.patchBody` does; the answer is a list) instead of the one-server path.
+    guild_settings: struct { guild: Id, body: []const u8, demo: ?GuildSettings = null, bulk: bool = false },
     custom_status: CustomStatus,
     /// Corpos de `globalNameBody` e `profileBody` (null = não muda).
     profile: struct { user_body: ?[]const u8 = null, profile_body: ?[]const u8 = null },
+    /// GET /guilds/{id}/onboarding: the questions of Channels & Roles > Customise.
+    onboarding_get: Id,
+    /// PUT /guilds/{id}/onboarding-responses. `body` is `onboarding.responsesBody`;
+    /// `picked` is what it says (the demo answers with it; the real one waits for Discord's).
+    onboarding_put: struct { guild: Id, body: []const u8, picked: []const Id },
 
     pub fn deinit(cmd: Cmd, gpa: std.mem.Allocator) void {
         switch (cmd) {
+            .onboarding_put => |p| {
+                gpa.free(p.body);
+                gpa.free(p.picked);
+            },
             .friend_by_name => |b| gpa.free(b),
             .guild_settings => |g| {
                 gpa.free(g.body);
@@ -543,6 +565,12 @@ pub const Event = union(enum) {
     friend_by_name: NameStatus,
     /// Perfil salvo (`ok`) ou não.
     profile_saved: bool,
+    /// A server's onboarding questions (the app keeps them; the data is moved).
+    onboarding: onboarding.Onboarding,
+    /// The options picked, as Discord says after a PUT (`picked` allocated; the app frees it).
+    onboarding_answers: struct { guild: Id, picked: []Id },
+    /// The GET failed: the next visit to the tab asks again.
+    onboarding_failed: Id,
 
     pub fn deinit(e: Event, gpa: std.mem.Allocator) void {
         switch (e) {
@@ -550,6 +578,11 @@ pub const Event = union(enum) {
             .guild_settings_one => |g| if (g.overrides.len > 0) gpa.free(g.overrides),
             .ignored_list => |l| gpa.free(l),
             .custom_status => |s| s.deinit(gpa),
+            .onboarding => |o| {
+                var x = o;
+                x.deinit();
+            },
+            .onboarding_answers => |a| gpa.free(a.picked),
             else => {},
         }
     }
@@ -566,6 +599,14 @@ pub const Action = union(enum) {
     friend_by_name: []const u8,
     /// `target`: servidor, canal ou DM; o app descobre de onde é.
     notif: struct { target: Id, change: Change },
+    /// "Browse Channels": follow or unfollow a channel or category (core/optin.zig).
+    optin: struct { guild: Id, channel: Id, on: bool },
+    /// Channels & Roles > Customise opened: ask for the server's questions (once).
+    onboarding_load: Id,
+    /// "Try again" on the Customise tab after the questions failed to load.
+    onboarding_retry: Id,
+    /// Tapped an option of a question (core/onboarding.zig works out what that means).
+    onboarding_pick: struct { guild: Id, option: Id },
     /// `choice` como em `expiryFor`.
     custom_status: struct { text: []const u8, emoji: []const u8, choice: u8 },
     clear_custom_status,
@@ -582,6 +623,14 @@ pub const FriendState = enum { sending, sent, captcha, rate_limited, failed };
 pub const State = struct {
     /// Por servidor (0 = DMs).
     guilds: std.AutoHashMapUnmanaged(Id, GuildSettings) = .empty,
+    /// Moves whenever the settings change (the channel list caches what they hide).
+    rev: u32 = 0,
+    /// The onboarding questions of the servers whose Customise tab was opened.
+    onboarding: std.AutoHashMapUnmanaged(Id, onboarding.Onboarding) = .empty,
+    /// Servers whose questions were already asked for (the GET happens once).
+    onboarding_asked: std.AutoHashMapUnmanaged(Id, void) = .empty,
+    /// Those whose GET failed: the tab says so and offers a retry, it never loops.
+    onboarding_failed: std.AutoHashMapUnmanaged(Id, void) = .empty,
     /// Quando o primeiro silêncio com prazo vence (0 = nenhum).
     next_expiry_ms: i64 = 0,
     custom: CustomStatus = .{},
@@ -607,6 +656,7 @@ pub const State = struct {
 
     /// Fica com as exceções de `gs`.
     pub fn put(s: *State, gs: GuildSettings) void {
+        s.rev +%= 1;
         const gop = s.guilds.getOrPut(ca, gs.guild) catch {
             if (gs.overrides.len > 0) ca.free(gs.overrides);
             return;
@@ -622,7 +672,32 @@ pub const State = struct {
         ca.free(list);
     }
 
+    pub fn onboardingOf(s: *State, guild: Id) ?*onboarding.Onboarding {
+        return s.onboarding.getPtr(guild);
+    }
+
+    /// Keeps `o` (and frees the one it replaces).
+    pub fn putOnboarding(s: *State, o: onboarding.Onboarding) void {
+        s.rev +%= 1;
+        const gop = s.onboarding.getOrPut(ca, o.guild) catch {
+            var x = o;
+            x.deinit();
+            return;
+        };
+        if (gop.found_existing) gop.value_ptr.deinit();
+        gop.value_ptr.* = o;
+    }
+
+    fn clearOnboarding(s: *State) void {
+        var it = s.onboarding.valueIterator();
+        while (it.next()) |o| o.deinit();
+        s.onboarding.clearRetainingCapacity();
+        s.onboarding_asked.clearRetainingCapacity();
+        s.onboarding_failed.clearRetainingCapacity();
+    }
+
     fn clearGuilds(s: *State) void {
+        s.rev +%= 1;
         var it = s.guilds.valueIterator();
         while (it.next()) |gs| if (gs.overrides.len > 0) ca.free(gs.overrides);
         s.guilds.clearRetainingCapacity();
@@ -649,6 +724,7 @@ pub const State = struct {
     /// Outra conta: nada daqui vale mais.
     pub fn reset(s: *State) void {
         s.clearGuilds();
+        s.clearOnboarding();
         s.next_expiry_ms = 0;
         s.custom.deinit(ca);
         s.custom = .{};
@@ -669,6 +745,9 @@ pub const State = struct {
     pub fn deinit(s: *State) void {
         s.reset();
         s.guilds.deinit(ca);
+        s.onboarding.deinit(ca);
+        s.onboarding_asked.deinit(ca);
+        s.onboarding_failed.deinit(ca);
         s.friends.deinit(ca);
     }
 };
@@ -788,6 +867,40 @@ test "corpos do PATCH de notificações" {
     const b3 = try settingsBody(gpa, null, .{ .channel_level = .{ .channel = 9, .level = .inherit } });
     defer gpa.free(b3);
     try std.testing.expectEqualStrings("{\"channel_overrides\":{\"9\":{\"muted\":false,\"mute_config\":null,\"message_notifications\":3,\"collapsed\":false}}}", b3);
+}
+
+test "muting a followed channel keeps it followed (the override goes whole, flags and all)" {
+    const gpa = std.testing.allocator;
+    var ov = [_]Override{
+        .{ .channel = 7, .level = .all, .flags = 4096 },
+        .{ .channel = 8 },
+    };
+    const gs: GuildSettings = .{ .guild = 1, .flags = 16384, .overrides = &ov };
+    const b1 = try settingsBody(gpa, &gs, .{ .channel_mute = .{ .channel = 7, .on = true } });
+    defer gpa.free(b1);
+    try std.testing.expectEqualStrings("{\"channel_overrides\":{\"7\":{\"muted\":true,\"mute_config\":{\"end_time\":null,\"selected_time_window\":-1},\"message_notifications\":0,\"collapsed\":false,\"flags\":4096}}}", b1);
+    // No flags on the override: the body is exactly what it was before this existed.
+    const b2 = try settingsBody(gpa, &gs, .{ .channel_mute = .{ .channel = 8, .on = true } });
+    defer gpa.free(b2);
+    try std.testing.expect(std.mem.indexOf(u8, b2, "flags") == null);
+    // The demo's answer keeps the flag too.
+    const next = try applied(gpa, &gs, 1, .{ .channel_mute = .{ .channel = 7, .on = true } });
+    defer gpa.free(next.overrides);
+    try std.testing.expectEqual(@as(u32, 4096), next.overrides[0].flags);
+    try std.testing.expectEqual(@as(u32, 16384), next.flags);
+}
+
+test "the revision moves with every change of the settings" {
+    var st: State = .{};
+    defer st.deinit();
+    const r0 = st.rev;
+    st.put(.{ .guild = 3 });
+    const r1 = st.rev;
+    try std.testing.expect(r1 != r0);
+    const list = try std.heap.c_allocator.alloc(GuildSettings, 1);
+    list[0] = .{ .guild = 4 };
+    st.replaceAll(list);
+    try std.testing.expect(st.rev != r1);
 }
 
 test "aplicar uma mudança cria a exceção que faltava" {

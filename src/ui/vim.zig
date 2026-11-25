@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("c");
 const d = @import("draw.zig");
 const State = @import("state.zig").State;
+const optin = @import("../core/optin.zig");
 
 /// Altura da lista de mensagens no último quadro (para a meia página).
 pub var page_h: f32 = 400;
@@ -115,6 +116,8 @@ fn nextChannel(ctx: *d.Ctx, delta: i32) void {
         const id = list[@intCast(at)];
         const cs = ctx.store.channel(id) orelse continue;
         if (cs.info.kind != .text or id == cur or !ctx.store.canAccess(&cs.info)) continue;
+        // Nor into one the channel list does not show (not followed in Channels & Roles).
+        if (!st.settings.show_hidden_channels and !optin.shows(st.conta.settings(st.guild), id, cs.info.parent)) continue;
         ctx.act(.{ .select_channel = id });
         keep_blur = true;
         return;

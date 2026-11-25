@@ -7,6 +7,8 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const conta = @import("../core/conta.zig");
 const conta_json = @import("conta_json.zig");
+const optin = @import("../core/optin.zig");
+const onboarding_json = @import("onboarding_json.zig");
 const status_proto = @import("status_proto.zig");
 const j = @import("jsonx.zig");
 const i18n = @import("../ui/i18n.zig");
@@ -242,18 +244,51 @@ pub fn execute(g: anytype, cmd: conta.Cmd) void {
             emit(g, .{ .friend_by_name = status });
         },
         .guild_settings => |gs| {
-            const path = (if (gs.guild == 0)
+            const path = if (gs.bulk) optin.patch_path else (if (gs.guild == 0)
                 std.fmt.bufPrint(&pb, "/users/@me/guilds/@me/settings", .{})
             else
                 std.fmt.bufPrint(&pb, "/users/@me/guilds/{d}/settings", .{gs.guild})) catch return;
             var resp = g.request("PATCH", path, gs.body) orelse return;
             defer resp.body.deinit(alloc);
-            if (resp.status >= 300) return g.noticeHttp(i18n.tr("não deu para mudar as notificações", "couldn't change notifications"), &resp);
-            // A resposta são as configurações inteiras do servidor.
+            if (resp.status >= 300) return g.noticeHttp(if (gs.bulk)
+                i18n.tr("não deu para mudar os canais que você segue", "couldn't change the channels you follow")
+            else
+                i18n.tr("não deu para mudar as notificações", "couldn't change notifications"), &resp);
+            // A resposta são as configurações inteiras do servidor (no caminho em lote,
+            // uma lista delas).
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), resp.body.items, .{}) catch return;
-            onGuildSettingsUpdate(g, v);
+            if (v == .array) {
+                for (v.array.items) |entry| onGuildSettingsUpdate(g, entry);
+            } else onGuildSettingsUpdate(g, v);
+        },
+        .onboarding_get => |guild| {
+            const path = std.fmt.bufPrint(&pb, "/guilds/{d}/onboarding", .{guild}) catch return;
+            // Any failure lets the next visit to the tab ask again.
+            var resp = g.request("GET", path, null) orelse return emit(g, .{ .onboarding_failed = guild });
+            defer resp.body.deinit(alloc);
+            if (resp.status >= 300) {
+                emit(g, .{ .onboarding_failed = guild });
+                return g.noticeHttp(i18n.tr("não deu para carregar as perguntas do servidor", "couldn't load the server's questions"), &resp);
+            }
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), resp.body.items, .{}) catch return emit(g, .{ .onboarding_failed = guild });
+            const ob = onboarding_json.parse(alloc, v, guild) catch return emit(g, .{ .onboarding_failed = guild });
+            emit(g, .{ .onboarding = ob });
+        },
+        .onboarding_put => |p| {
+            const path = std.fmt.bufPrint(&pb, "/guilds/{d}/onboarding-responses", .{p.guild}) catch return;
+            var resp = g.request("PUT", path, p.body) orelse return;
+            defer resp.body.deinit(alloc);
+            if (resp.status >= 300) return g.noticeHttp(i18n.tr("não deu para salvar suas respostas", "couldn't save your answers"), &resp);
+            // The answer says which options are picked now (what Discord kept).
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), resp.body.items, .{}) catch return;
+            const picked = onboarding_json.answers(alloc, v) catch return;
+            emit(g, .{ .onboarding_answers = .{ .guild = p.guild, .picked = picked } });
         },
         .custom_status => |cs| customStatus(g, cs),
         .profile => |p| {

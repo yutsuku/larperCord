@@ -54,6 +54,8 @@ test {
     _ = @import("core/stickers.zig");
     _ = @import("core/artwork.zig");
     _ = @import("core/channel_filter.zig");
+    _ = @import("core/optin.zig");
+    _ = @import("core/onboarding.zig");
     _ = @import("core/webp_anim.zig");
     _ = @import("ui/apng_webp.zig");
     _ = @import("core/reply_preview.zig");
@@ -67,6 +69,7 @@ test {
     _ = @import("net/voice_info_json.zig");
     _ = @import("net/voz_movido.zig");
     _ = @import("net/limits_json.zig");
+    _ = @import("net/onboarding_json.zig");
     _ = @import("core/conta.zig");
     _ = @import("theme/kdl.zig");
     _ = @import("theme/color.zig");

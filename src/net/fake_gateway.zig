@@ -15,6 +15,8 @@ const jsonx = @import("jsonx.zig");
 const envio_json = @import("envio_json.zig");
 const envio = @import("../core/envio.zig");
 const polls = @import("../core/polls.zig");
+const conta = @import("../core/conta.zig");
+const optin = @import("../core/optin.zig");
 const social = @import("social.zig");
 const thread_json = @import("thread_json.zig");
 const stickers = @import("../core/stickers.zig");
@@ -572,6 +574,14 @@ pub const Gateway = struct {
             const rs2 = try alloc.alloc(types.Role, 1);
             rs2[0] = .{ .id = guildId(locked_guild), .guild = guildId(locked_guild), .name = try alloc.dupe(u8, "@everyone"), .permissions = rs[0].permissions };
             g.emit(.{ .roles = .{ .guild = guildId(locked_guild), .roles = rs2 } });
+        }
+        // Channels & Roles: o último servidor só mostra o que seguimos (a categoria
+        // "informações" inteira e três canais soltos); "voz" fica sem nada e some.
+        {
+            const gi: usize = 9;
+            const ovs = try alloc.alloc(conta.Override, 4);
+            for ([_]usize{ 0, 4, 5, 9 }, 0..) |ci, k| ovs[k] = .{ .channel = channelId(gi, ci), .flags = optin.channel_opt_in };
+            g.emit(.{ .conta = .{ .guild_settings_one = .{ .guild = guildId(gi), .flags = optin.guild_opt_in_on, .overrides = ovs } } });
         }
         for (relations, 0..) |rel, i| g.emit(.{ .relationship = .{ .user = rel.user, .kind = rel.kind, .since_ms = nowMs() - @as(i64, @intCast(i + 1)) * 97 * 86_400_000 } });
         // Nosso membro em dois servidores: de castigo por 3 h no "Minecraft SMP" e

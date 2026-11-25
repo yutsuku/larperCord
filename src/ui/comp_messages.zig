@@ -364,6 +364,8 @@ fn selectionRange(ctx: *d.Ctx, cs: *store_mod.ChannelState) ?SelRange {
 
 pub fn messages(ctx: *d.Ctx, n: *const kdl.Node, r_in: d.Rect) void {
     if (ctx.st.friends) return @import("comp_friends.zig").page(ctx, n, r_in);
+    // Channels & Roles: the checklist of followed channels in place of the conversation.
+    if (ctx.st.browseOpen()) return @import("comp_browse.zig").page(ctx, n, r_in);
     // Na tela da call, a grade com cada um no lugar da conversa.
     if (call_grid.guildCall(ctx)) |vcs| return call_grid.page(ctx, n, r_in, vcs);
     // A bandeja de arquivos fica entre a conversa e a caixa de texto.
@@ -1716,7 +1718,7 @@ pub fn composer(ctx: *d.Ctx, n: *const kdl.Node, r_in: d.Rect) void {
     // Só a caixa do chat recebe a conversão do IME. Quem desenha outra caixa
     // neste quadro (ou o painel de configurações) deixa esta desligada.
     ime.beginComposer();
-    if (ctx.st.friends) return;
+    if (ctx.st.friends or ctx.st.browseOpen()) return;
     // Na tela da call, os botões da faixa de voz no lugar da caixa.
     if (call_grid.guildCall(ctx) != null) {
         composer_extra = 0;

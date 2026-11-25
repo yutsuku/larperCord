@@ -1336,6 +1336,8 @@ pub const App = struct {
         if (cs.info.kind != .text and cs.info.kind != .forum) return;
         app.st.guild = cs.info.guild;
         app.st.friends = false;
+        // A channel opened from the list leaves Channels & Roles.
+        app.st.browse = 0;
         // Um canal de texto aberto sai da tela da call.
         app.st.call_view = false;
         app.subscribeTo(cs);

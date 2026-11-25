@@ -33,6 +33,12 @@ fn level(v: ?Value) ?conta.Level {
     };
 }
 
+/// `flags` (absent means 0: Discord leaves the key out when nothing is set).
+fn flagsOf(v: ?Value) u32 {
+    const n = j.int(v) orelse return 0;
+    return @intCast(std.math.clamp(n, 0, std.math.maxInt(u32)));
+}
+
 /// Limite de exceções por servidor (uma conta normal tem dezenas).
 const max_overrides = 4096;
 
@@ -50,6 +56,7 @@ pub fn one(gpa: std.mem.Allocator, v: Value) !?conta.GuildSettings {
         .level = if (lv) |l| (if (l == .inherit) null else l) else null,
         .suppress_everyone = boolOf(j.get(v, "suppress_everyone")),
         .suppress_roles = boolOf(j.get(v, "suppress_roles")),
+        .flags = flagsOf(j.get(v, "flags")),
     };
     // No objeto completo é uma lista; aceita também o mapa da forma parcial.
     const ov = j.get(v, "channel_overrides");
@@ -85,6 +92,7 @@ fn override(e: Value, key: ?Id) ?conta.Override {
         .mute_window = mc.window,
         .level = level(j.get(e, "message_notifications")) orelse .inherit,
         .collapsed = boolOf(j.get(e, "collapsed")),
+        .flags = flagsOf(j.get(e, "flags")),
     };
 }
 
@@ -157,6 +165,35 @@ test "user_guild_settings: servidor, DMs, prazos e exceções" {
     ));
     try std.testing.expectEqual(@as(Id, 50), old[0].overrides[0].channel);
     try std.testing.expect(old[0].overrides[0].muted);
+}
+
+test "opt-in: the flags of the server and of its channels, in the PATCH answer's list shape" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    // The shape of the official client's answer: a list of whole entries, `flags` left
+    // out of an override when it is 0, and a server flags value of 16384.
+    const l = try list(ar, try parse(ar,
+        \\[{"guild_id":"5","flags":16384,"muted":true,"message_notifications":1,"hide_muted_channels":false,"version":9,
+        \\  "channel_overrides":[
+        \\   {"channel_id":"10","message_notifications":3,"muted":false,"mute_config":null,"collapsed":false,"flags":4096},
+        \\   {"channel_id":"11","message_notifications":3,"muted":true,"mute_config":{"end_time":null,"selected_time_window":-1},"collapsed":false},
+        \\   {"channel_id":"12","message_notifications":3,"muted":false,"mute_config":null,"collapsed":true,"flags":4160}]},
+        \\ {"guild_id":"6","muted":false,"channel_overrides":[]}]
+    ));
+    try std.testing.expectEqual(@as(usize, 2), l.len);
+    try std.testing.expectEqual(@as(u32, 16384), l[0].flags);
+    try std.testing.expectEqual(@as(u32, 0), l[1].flags);
+    try std.testing.expectEqual(@as(usize, 3), l[0].overrides.len);
+    try std.testing.expectEqual(@as(u32, 4096), l[0].overrides[0].flags);
+    try std.testing.expectEqual(@as(u32, 0), l[0].overrides[1].flags);
+    try std.testing.expectEqual(@as(u32, 4160), l[0].overrides[2].flags);
+    // A nonsense value is read as 0, never as a huge or negative flag set.
+    const odd = try list(ar, try parse(ar,
+        \\[{"guild_id":"7","flags":-5,"channel_overrides":{"70":{"flags":"x"}}}]
+    ));
+    try std.testing.expectEqual(@as(u32, 0), odd[0].flags);
+    try std.testing.expectEqual(@as(u32, 0), odd[0].overrides[0].flags);
 }
 
 test "user_ignored nas relações" {

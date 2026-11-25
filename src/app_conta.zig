@@ -4,6 +4,8 @@
 const std = @import("std");
 const App = @import("app.zig").App;
 const conta = @import("core/conta.zig");
+const optin = @import("core/optin.zig");
+const onboarding = @import("core/onboarding.zig");
 const types = @import("core/types.zig");
 const leitura = @import("core/leitura.zig");
 const store_mod = @import("core/store.zig");
@@ -60,6 +62,14 @@ pub fn handle(app: *App, a: conta.Action) void {
             app.cmd(.{ .conta = .{ .friend_by_name = body } });
         },
         .notif => |n| notif(app, n.target, n.change),
+        .optin => |o| optIn(app, o.guild, o.channel, o.on),
+        .onboarding_load => |g| onboardingLoad(app, g),
+        .onboarding_pick => |p| onboardingPick(app, p.guild, p.option),
+        .onboarding_retry => |g| {
+            _ = app.st.conta.onboarding_asked.remove(g);
+            _ = app.st.conta.onboarding_failed.remove(g);
+            onboardingLoad(app, g);
+        },
         .custom_status => |cs| {
             defer st.gpa.free(cs.text);
             defer st.gpa.free(cs.emoji);
@@ -128,6 +138,40 @@ fn notif(app: *App, target: Id, change: conta.Change) void {
     app.cmd(.{ .conta = .{ .guild_settings = .{ .guild = guild, .body = body, .demo = demo } } });
 }
 
+/// Channels & Roles > Customise opened: ask for the server's questions, once (a
+/// failed ask is forgotten, so the next visit tries again).
+fn onboardingLoad(app: *App, guild: Id) void {
+    if (app.st.conta.onboarding_asked.contains(guild)) return;
+    app.st.conta.onboarding_asked.put(ca, guild, {}) catch return;
+    app.cmd(.{ .conta = .{ .onboarding_get = guild } });
+}
+
+/// Tapped an option: what that means for the picks is in core/onboarding.zig. The
+/// list changes when Discord confirms, like the rest of the account's settings.
+fn onboardingPick(app: *App, guild: Id, option: Id) void {
+    const ob = app.st.conta.onboardingOf(guild) orelse return;
+    const picks = (onboarding.toggled(ca, ob, option) catch return) orelse return;
+    const body = onboarding.responsesBody(ca, ob, picks, nowMs()) catch return ca.free(picks);
+    app.cmd(.{ .conta = .{ .onboarding_put = .{ .guild = guild, .body = body, .picked = picks } } });
+}
+
+/// "Browse Channels": follow or unfollow a channel or category. Goes to the account
+/// (every device agrees); the list changes when Discord confirms, like notifications.
+fn optIn(app: *App, guild: Id, channel: Id, on: bool) void {
+    const cur = app.st.conta.settings(guild);
+    // Never switches the mode on by itself: that would hide every channel not followed.
+    if (!optin.modeOn(cur)) return;
+    const cs = app.store.channel(channel) orelse return;
+    if (cs.info.guild != guild) return;
+    // Inside a followed category the channel is not changed alone (the page says why).
+    if (cs.info.parent) |p| if (optin.following(cur, p)) return;
+    const flags = optin.flagsFor(cur, channel, on);
+    if (flags == optin.flagsOf(cur, channel)) return;
+    const body = optin.patchBody(ca, guild, channel, flags) catch return;
+    const demo: ?conta.GuildSettings = if (app.store.demo) optin.applied(ca, cur, guild, channel, on) catch null else null;
+    app.cmd(.{ .conta = .{ .guild_settings = .{ .guild = guild, .body = body, .demo = demo, .bulk = true } } });
+}
+
 fn saveProfile(app: *App, name: []const u8, pronouns: []const u8, bio: []const u8) void {
     const st = &app.st;
     if (st.conta.profile_busy) return;
@@ -171,6 +215,21 @@ pub fn onEvent(app: *App, e: conta.Event) void {
         .ignored_list => |ids| {
             defer ca.free(ids);
             st.filtros.setAccountList(st.gpa, ids);
+        },
+        // The questions of a server: the state keeps them.
+        .onboarding => |ob| {
+            _ = st.conta.onboarding_failed.remove(ob.guild);
+            st.conta.putOnboarding(ob);
+        },
+        .onboarding_answers => |a| {
+            defer ca.free(a.picked);
+            if (st.conta.onboardingOf(a.guild)) |ob| ob.setPicked(a.picked);
+            st.conta.rev +%= 1;
+        },
+        // Stays "asked": the tab shows the failure and a retry, so it never loops.
+        .onboarding_failed => |g| {
+            st.conta.onboarding_failed.put(ca, g, {}) catch {};
+            st.conta.rev +%= 1;
         },
         .ignored => |ig| {
             const was = st.filtros.account.contains(ig.user);
