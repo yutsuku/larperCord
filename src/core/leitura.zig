@@ -121,13 +121,14 @@ fn applyOne(store: *Store, f: *Filtros, gpa: std.mem.Allocator, cs: *store_mod.C
         const joined = if (store.guild(cs.info.guild)) |g| g.joined_id else 0;
         unread = joined != 0 and cs.info.last_message > joined;
     }
-    // O que não dá para abrir não fica aceso.
-    if (!store.canAccess(&cs.info)) {
+    // O que não dá para abrir não fica aceso, nem a thread em que não estamos (o
+    // Discord só acompanha a leitura das que seguimos).
+    if (!store.canAccess(&cs.info) or !store_mod.Store.tracksUnread(&cs.info)) {
         unread = false;
         mentions = 0;
     }
     if (store_mod.read_debug and unread) std.log.info("leitura: canal {d} (servidor {d}) acendeu: registro do Discord, lido até {d}, última {d}, menções {d}", .{ cs.info.id, cs.info.guild, cs.read_id, cs.info.last_message, mentions });
-    cs.info.unread = unread;
+    store.setUnread(cs, unread);
     if (mentions > 0) f.setCount(gpa, store, cs.info.id, mentions);
     // Modo foco: só DMs e menções marcam não lido; o resto volta no fim.
     if (unread and mentions == 0 and cs.info.guild != 0 and f.focusOn(now_ms)) f.quiet(gpa, store, cs.info.id);
@@ -318,6 +319,51 @@ test "read_state do READY: não lidos, menções, sem registro, sem acesso e foc
     f.endFocus(&s);
     try std.testing.expect(s.channel(13).?.info.unread);
     try std.testing.expect(s.guild(5).?.unread);
+}
+
+test "READY: a thread we never followed does not light up, even if it is newer than our join" {
+    const ca = std.heap.c_allocator;
+    const gpa = std.testing.allocator;
+    var s = Store.init(gpa);
+    defer s.deinit();
+    var f: Filtros = .{};
+    defer f.deinit(gpa);
+    const guilds = try ca.alloc(types.Guild, 1);
+    guilds[0] = .{ .id = 5, .name = try ca.dupe(u8, "g"), .acronym = try ca.dupe(u8, "G"), .joined_id = 500, .owner = 1 };
+    const chans = try ca.alloc(types.Channel, 2);
+    chans[0] = .{ .id = 30, .guild = 5, .kind = .forum, .name = try ca.dupe(u8, "forum"), .topic = try ca.dupe(u8, "") };
+    chans[1] = .{ .id = 40, .guild = 5, .name = try ca.dupe(u8, "texto"), .topic = try ca.dupe(u8, "") };
+    try s.apply(.{ .ready = .{ .me = 1, .users = try ca.alloc(types.User, 0), .guilds = guilds, .channels = chans, .voice = try ca.alloc([2]Id, 0) } }, 0);
+    // Threads, all newer than our join (500): 31 we follow, 32 we do not (in the forum),
+    // 41 we do not (in a text channel).
+    const mk = struct {
+        fn thread(a: std.mem.Allocator, id: Id, parent: Id, last: Id, joined: bool) !types.Channel {
+            return .{ .id = id, .guild = 5, .parent = parent, .name = try a.dupe(u8, "fio"), .topic = try a.dupe(u8, ""), .last_message = last, .thread = .{ .last_message = last, .joined = joined, .joined_known = joined } };
+        }
+    };
+    try s.apply(.{ .channel_upsert = try mk.thread(ca, 31, 30, 700, true) }, 0);
+    try s.apply(.{ .channel_upsert = try mk.thread(ca, 32, 30, 800, false) }, 0);
+    try s.apply(.{ .channel_upsert = try mk.thread(ca, 41, 40, 900, false) }, 0);
+    // The server sends a read marker only for the one we follow.
+    const entries = try ca.alloc(types.ReadEntry, 1);
+    entries[0] = .{ .channel = 31, .last_read = 650 };
+    try s.apply(.{ .read_states = .{ .entries = entries } }, 0);
+    applyReady(&s, &f, gpa, 0);
+    try std.testing.expect(s.channel(31).?.info.unread);
+    try std.testing.expect(!s.channel(32).?.info.unread);
+    try std.testing.expect(!s.channel(41).?.info.unread);
+    // The forum lists only the followed post, and lights for it.
+    const fi = s.threadIndex(30).?;
+    try std.testing.expectEqual(@as(u8, 1), fi.n_shown);
+    try std.testing.expectEqual(@as(Id, 31), fi.shown[0]);
+    try std.testing.expect(fi.unread);
+    // Nothing that was never followed lights the text channel's thread row.
+    try std.testing.expect(!s.threadIndex(40).?.unread);
+    // Stop following the only lit thread: its mark goes, and it leaves the forum's list.
+    try s.apply(.{ .thread_joined = .{ .thread = 31, .joined = false } }, 0);
+    try std.testing.expect(!s.channel(31).?.info.unread);
+    try std.testing.expect(!s.threadIndex(30).?.unread);
+    try std.testing.expectEqual(@as(u8, 0), s.threadIndex(30).?.n_shown);
 }
 
 test "mensagem nova: marcador do que já tinha sido lido e nossa própria mensagem" {

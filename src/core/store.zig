@@ -785,11 +785,12 @@ pub const Store = struct {
             if (cs.info.thread != null and cs.info.parent != ch.parent) s.dropFromIndex(ch.id, cs.info.parent);
             freeChannelInfo(&cs.info);
             cs.info = ch;
-            cs.info.unread = unread;
+            cs.info.unread = unread and tracksUnread(&cs.info);
             cs.info.last_message = last;
         } else {
             const cs = try s.gpa.create(ChannelState);
             cs.* = .{ .info = ch };
+            cs.info.unread = cs.info.unread and tracksUnread(&cs.info);
             try s.channels.put(s.gpa, ch.id, cs);
         }
         if (ch.thread != null) return s.indexThread(ch.id, ch.parent, was_known);
@@ -1168,7 +1169,10 @@ pub const Store = struct {
             }
         };
         @import("sort.zig").stable(Id, ti.all.items, Sort{ .s = s }, Sort.lt);
-        // Num fórum, cada post seria uma linha: só as nossas e as não lidas.
+        // Só as threads que seguimos, num canal de texto ou num fórum, como no Discord:
+        // uma que não seguimos não acende nada e não tem por que ocupar a lista (a de um
+        // canal de 19 threads ativas virava 19 linhas). As outras continuam no painel
+        // "Threads" do canal.
         const forum = if (s.channel(parent)) |p| p.info.kind == .forum else false;
         ti.n_shown = 0;
         ti.more = 0;
@@ -1177,7 +1181,7 @@ pub const Store = struct {
             const cs = s.channel(id) orelse continue;
             const t = cs.info.thread orelse continue;
             if (t.archived) continue;
-            if (forum and !t.joined and !cs.info.unread) continue;
+            if (!t.joined) continue;
             if (ti.n_shown == ti.shown.len) {
                 if (!forum) ti.more += 1;
                 continue;
@@ -1947,6 +1951,8 @@ pub const Store = struct {
         const t = if (cs.info.thread) |*t| t else return;
         t.joined = joined;
         t.joined_known = true;
+        // Saindo de uma thread, o que tinha de não lido sai junto.
+        if (!joined) s.setUnread(cs, false);
         s.touchThreads(cs.info.parent);
     }
 
@@ -2420,7 +2426,7 @@ pub const Store = struct {
         // Falar é ter lido: o Discord marca sozinho quando mandamos.
         if (m.author == s.me and m.id != 0) {
             cs.read_id = @max(cs.read_id, m.id);
-            cs.info.unread = false;
+            s.setUnread(cs, false);
             cs.hold_unread = false;
             // A linha fica no lugar (a conversa não pula); o botão do topo sai.
             cs.divider_seen = true;
@@ -2449,12 +2455,13 @@ pub const Store = struct {
                 return;
             };
         }
-        if (m.author != s.me and m.channel != 0) {
+        // (Numa thread em que não estamos, nada acende: ver `tracksUnread`.)
+        if (m.author != s.me and m.channel != 0 and tracksUnread(&cs.info)) {
             // Estava tudo lido: o marcador é a última de antes desta.
             if (!cs.info.unread and prev_last > cs.read_id) cs.read_id = prev_last;
             if (!cs.info.unread) {
                 if (read_debug) std.log.info("leitura: canal {d} (servidor {d}) acendeu: mensagem nova {d}", .{ m.channel, cs.info.guild, m.id });
-                cs.info.unread = true;
+                s.setUnread(cs, true);
                 s.refreshGuildUnread(cs.info.guild);
             }
         }
@@ -2688,9 +2695,28 @@ pub const Store = struct {
         if (new_read == cs.read_id and unread == cs.info.unread) return;
         if (read_debug and unread and !cs.info.unread) std.log.info("leitura: canal {d} (servidor {d}) acendeu: ack até {d}, última conhecida {d}, manual {}", .{ channel_id, cs.info.guild, message, cs.info.last_message, manual });
         cs.read_id = new_read;
-        cs.info.unread = unread;
+        s.setUnread(cs, unread);
         s.refreshGuildUnread(cs.info.guild);
         s.rev +%= 1;
+    }
+
+    /// Does the channel keep an unread mark we can trust? A thread we are not in does
+    /// not: Discord only tracks reading for the threads we joined. With no marker, one
+    /// we never opened counted as "everything since we joined the server" and lit up
+    /// forever (and, in a forum, kept itself in the list because of it).
+    pub fn tracksUnread(info: *const types.Channel) bool {
+        return if (info.thread) |t| t.joined else true;
+    }
+
+    /// The one way to write a channel's unread mark. A thread we are not in never gets
+    /// one, and a thread's mark is part of what its parent's cached list shows (the dot
+    /// on the forum, which posts are listed): that list is refreshed when it changes,
+    /// which a bare assignment never did (an ack from another device left it stale).
+    pub fn setUnread(s: *Store, cs: *ChannelState, value: bool) void {
+        const v = value and tracksUnread(&cs.info);
+        if (cs.info.unread == v) return;
+        cs.info.unread = v;
+        if (cs.info.thread != null) s.touchThreads(cs.info.parent);
     }
 
     /// O ponto do servidor na barra: algum canal não lido e não silenciado.
@@ -3354,20 +3380,110 @@ test "thread fica fora da lista de canais, no índice do pai, e sai junto com el
     try s.apply(.{ .channel_upsert = try testThread(100, 10, 7) }, 0);
     try s.apply(.{ .channel_upsert = try testThread(101, 10, 9) }, 0);
     try std.testing.expectEqual(@as(usize, 1), s.channelsOf(5).len);
+    // Sem seguir nenhuma, o canal não lista thread nenhuma (como no Discord).
+    const ti0 = s.threadIndex(10).?;
+    try std.testing.expectEqual(@as(u8, 0), ti0.n_shown);
+    try std.testing.expectEqual(@as(@TypeOf(ti0.more), 0), ti0.more);
+    // Seguindo as duas: sem mensagem, conta o ID (a criação): 101 é a mais recente.
+    try s.apply(.{ .thread_joined = .{ .thread = 100, .joined = true } }, 0);
+    try s.apply(.{ .thread_joined = .{ .thread = 101, .joined = true } }, 0);
     const ti = s.threadIndex(10).?;
     try std.testing.expectEqual(@as(u8, 2), ti.n_shown);
-    // Sem mensagem, conta o ID (a criação): 101 é a mais recente.
     try std.testing.expectEqual(@as(Id, 101), ti.shown[0]);
     // Mensagem nova na 100: conta, sobe e marca não lida no recorte.
     try s.apply(.{ .message_create = .{ .id = 500, .channel = 100, .author = 2, .timestamp = 1, .content = try c_alloc.dupe(u8, "oi") } }, 0);
     const ti2 = s.threadIndex(10).?;
     try std.testing.expectEqual(@as(Id, 100), ti2.shown[0]);
     try std.testing.expect(ti2.unread);
+    // Deixando de seguir a 101: sai da lista e, como o Discord não acompanha a leitura
+    // do que não seguimos, nada acende nela.
+    try s.apply(.{ .thread_joined = .{ .thread = 101, .joined = false } }, 0);
+    try std.testing.expectEqual(@as(u8, 1), s.threadIndex(10).?.n_shown);
+    try s.apply(.{ .message_create = .{ .id = 501, .channel = 101, .author = 2, .timestamp = 1, .content = try c_alloc.dupe(u8, "oi") } }, 0);
+    try std.testing.expect(!s.channel(101).?.info.unread);
     try std.testing.expectEqual(@as(u32, 1), s.channel(100).?.info.thread.?.message_count);
     // Pai apagado leva as threads.
     try s.apply(.{ .channel_delete = 10 }, 0);
     try std.testing.expect(s.channel(100) == null and s.channel(101) == null);
     try std.testing.expect(s.threadIndex(10) == null);
+}
+
+test "canal de texto com muitas threads ativas: só as que seguimos, e o teto conta só entre elas" {
+    var s = Store.init(std.testing.allocator);
+    defer s.deinit();
+    _ = try testStore(&s);
+    // 19 threads ativas, como no canal do relato: nenhuma seguida, nenhuma linha.
+    var id: Id = 200;
+    while (id < 219) : (id += 1) try s.apply(.{ .channel_upsert = try testThread(id, 10, id) }, 0);
+    const none = s.threadIndex(10).?;
+    try std.testing.expectEqual(@as(u8, 0), none.n_shown);
+    try std.testing.expectEqual(@as(@TypeOf(none.more), 0), none.more);
+    // Seguindo uma só (a mais antiga), é a única linha.
+    try s.apply(.{ .thread_joined = .{ .thread = 200, .joined = true } }, 0);
+    const one = s.threadIndex(10).?;
+    try std.testing.expectEqual(@as(u8, 1), one.n_shown);
+    try std.testing.expectEqual(@as(Id, 200), one.shown[0]);
+    try std.testing.expectEqual(@as(@TypeOf(one.more), 0), one.more);
+    // Seguindo todas, o teto vale e o resto vira "mais N" (só aqui se conta).
+    id = 201;
+    while (id < 219) : (id += 1) try s.apply(.{ .thread_joined = .{ .thread = id, .joined = true } }, 0);
+    const all = s.threadIndex(10).?;
+    try std.testing.expectEqual(@as(usize, all.shown.len), @as(usize, all.n_shown));
+    try std.testing.expectEqual(@as(usize, 19 - all.shown.len), @as(usize, all.more));
+    // Arquivar uma seguida a tira da lista.
+    var archived = try testThread(218, 10, 218);
+    archived.thread.?.archived = true;
+    archived.thread.?.joined = true;
+    archived.thread.?.joined_known = true;
+    try s.apply(.{ .channel_upsert = archived }, 0);
+    try std.testing.expectEqual(@as(usize, 18 - all.shown.len), @as(usize, s.threadIndex(10).?.more));
+}
+
+test "fórum: só os posts que seguimos aparecem; o que não seguimos não acende; ack e sair atualizam a lista" {
+    const c_alloc = std.heap.c_allocator;
+    var s = Store.init(std.testing.allocator);
+    defer s.deinit();
+    _ = try testStore(&s);
+    // Um fórum (11) com três posts: seguimos o 110; o 111 e o 112 não.
+    try s.apply(.{ .channel_upsert = .{ .id = 11, .guild = 5, .kind = .forum, .name = try c_alloc.dupe(u8, "forum"), .topic = try c_alloc.dupe(u8, "") } }, 0);
+    try s.apply(.{ .channel_upsert = try testThread(110, 11, 0) }, 0);
+    try s.apply(.{ .channel_upsert = try testThread(111, 11, 0) }, 0);
+    try s.apply(.{ .channel_upsert = try testThread(112, 11, 0) }, 0);
+    try s.apply(.{ .thread_joined = .{ .thread = 110, .joined = true } }, 0);
+    const ti = s.threadIndex(11).?;
+    try std.testing.expectEqual(@as(u8, 1), ti.n_shown);
+    try std.testing.expectEqual(@as(Id, 110), ti.shown[0]);
+    try std.testing.expect(!ti.unread);
+
+    // Mensagem num post que não seguimos: não acende e não entra na lista.
+    try s.apply(.{ .message_create = .{ .id = 600, .channel = 111, .author = 2, .timestamp = 1, .content = try c_alloc.dupe(u8, "oi") } }, 0);
+    try std.testing.expect(!s.channel(111).?.info.unread);
+    try std.testing.expectEqual(@as(u8, 1), s.threadIndex(11).?.n_shown);
+    try std.testing.expect(!s.threadIndex(11).?.unread);
+
+    // Mensagem no que seguimos: acende, e o fórum também (o recorte do pai).
+    try s.apply(.{ .message_create = .{ .id = 601, .channel = 110, .author = 2, .timestamp = 1, .content = try c_alloc.dupe(u8, "oi") } }, 0);
+    try std.testing.expect(s.channel(110).?.info.unread);
+    try std.testing.expect(s.threadIndex(11).?.unread);
+
+    // Lido em outro dispositivo: apaga na hora, sem esperar outra coisa mexer na lista.
+    s.applyAck(110, 601, false);
+    try std.testing.expect(!s.channel(110).?.info.unread);
+    try std.testing.expect(!s.threadIndex(11).?.unread);
+
+    // De novo não lida; sair do post leva a marca embora e ele sai da lista.
+    try s.apply(.{ .message_create = .{ .id = 602, .channel = 110, .author = 2, .timestamp = 1, .content = try c_alloc.dupe(u8, "oi") } }, 0);
+    try std.testing.expect(s.threadIndex(11).?.unread);
+    try s.apply(.{ .thread_joined = .{ .thread = 110, .joined = false } }, 0);
+    try std.testing.expect(!s.channel(110).?.info.unread);
+    try std.testing.expectEqual(@as(u8, 0), s.threadIndex(11).?.n_shown);
+    try std.testing.expect(!s.threadIndex(11).?.unread);
+
+    // Passar a seguir o 111 o põe na lista, sem marca antiga.
+    try s.apply(.{ .thread_joined = .{ .thread = 111, .joined = true } }, 0);
+    try std.testing.expectEqual(@as(u8, 1), s.threadIndex(11).?.n_shown);
+    try std.testing.expectEqual(@as(Id, 111), s.threadIndex(11).?.shown[0]);
+    try std.testing.expect(!s.channel(111).?.info.unread);
 }
 
 test "THREAD_LIST_SYNC arquiva o que não veio e THREAD_UPDATE não esquece que estamos nela" {

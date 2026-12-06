@@ -249,7 +249,7 @@ pub const Filtros = struct {
     pub fn endFocus(f: *Filtros, store: *store_mod.Store) void {
         var it = f.focus_quiet.keyIterator();
         while (it.next()) |ch| if (store.channel(ch.*)) |cs| {
-            cs.info.unread = true;
+            store.setUnread(cs, true);
             store.refreshGuildUnread(cs.info.guild);
         };
         store.rev +%= 1;
@@ -268,7 +268,7 @@ pub const Filtros = struct {
     /// marca não lido agora (só quando o foco acabar).
     pub fn quiet(f: *Filtros, gpa: std.mem.Allocator, store: *store_mod.Store, ch: Id) void {
         const cs = store.channel(ch) orelse return;
-        cs.info.unread = false;
+        store.setUnread(cs, false);
         store.refreshGuildUnread(cs.info.guild);
         store.rev +%= 1;
         f.focus_quiet.put(gpa, ch, {}) catch {};

@@ -1520,7 +1520,7 @@ pub const App = struct {
             if (items[i].msg.id != 0) break items[i].msg.id;
         } else leitura.beforeId(id);
         cs.read_id = prev;
-        cs.info.unread = true;
+        app.store.setUnread(cs, true);
         cs.hold_unread = true;
         cs.divider_after = prev;
         cs.divider_seen = false;
